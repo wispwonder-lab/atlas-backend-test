@@ -22,6 +22,7 @@ export default async function handler(req, res) {
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const resendKey = process.env.RESEND_API_KEY;
   if (!serviceKey || !resendKey) {
+    console.error('[booking-confirmation] Missing configuration', { appointmentId, missingServiceRoleKey: !serviceKey, missingResendKey: !resendKey });
     return res.status(500).json({ error: 'Required email service configuration is missing.' });
   }
 
@@ -32,12 +33,19 @@ export default async function handler(req, res) {
       + '&select=id,status,appointment_date,appointment_time,confirmation_sent_at,patients(first_name,email),practitioners(name),locations(name),practices(name)&limit=1';
     const lookupResp = await fetch(lookupUrl, { headers });
     const rows = await lookupResp.json();
-    if (!lookupResp.ok) return res.status(500).json({ error: 'Could not load the booking details.' });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: 'Appointment not found.' });
+    if (!lookupResp.ok) {
+      console.error('[booking-confirmation] Appointment lookup failed', { appointmentId, status: lookupResp.status, response: rows });
+      return res.status(500).json({ error: 'Could not load the booking details.' });
+    }
+    if (!rows || rows.length === 0) {
+      console.error('[booking-confirmation] Appointment not found', { appointmentId });
+      return res.status(404).json({ error: 'Appointment not found.' });
+    }
 
     const appt = rows[0];
     const status = String(appt.status || '').toLowerCase();
     if (['cancelled', 'canceled', 'no-show', 'noshow'].includes(status)) {
+      console.error('[booking-confirmation] Appointment is inactive', { appointmentId, status });
       return res.status(409).json({ error: 'This appointment is no longer active.' });
     }
     if (appt.confirmation_sent_at) {
@@ -45,7 +53,10 @@ export default async function handler(req, res) {
     }
 
     const patient = appt.patients;
-    if (!patient || !patient.email) return res.status(422).json({ error: 'No email address is saved for this patient.' });
+    if (!patient || !patient.email) {
+      console.error('[booking-confirmation] Patient email missing', { appointmentId, patientRecordFound: !!patient });
+      return res.status(422).json({ error: 'No email address is saved for this patient.' });
+    }
 
     // Claim this appointment before sending so repeated public requests cannot
     // trigger duplicate confirmation emails.
@@ -58,7 +69,10 @@ export default async function handler(req, res) {
       }
     );
     const claimed = await claimResp.json();
-    if (!claimResp.ok) return res.status(500).json({ error: 'Could not reserve the confirmation email.' });
+    if (!claimResp.ok) {
+      console.error('[booking-confirmation] Confirmation claim failed', { appointmentId, status: claimResp.status, response: claimed });
+      return res.status(500).json({ error: 'Could not reserve the confirmation email.' });
+    }
     if (!claimed || claimed.length === 0) return res.status(200).json({ success: true, alreadySent: true });
 
     const practitionerName = appt.practitioners ? appt.practitioners.name : 'your practitioner';
@@ -93,16 +107,23 @@ export default async function handler(req, res) {
     const sendData = await sendResp.json().catch(() => ({}));
 
     if (!sendResp.ok) {
-      await fetch(SUPABASE_URL + '/rest/v1/appointments?id=eq.' + encodeURIComponent(appointmentId), {
+      console.error('[booking-confirmation] Resend rejected confirmation', { appointmentId, status: sendResp.status, response: sendData });
+      const rollbackResp = await fetch(SUPABASE_URL + '/rest/v1/appointments?id=eq.' + encodeURIComponent(appointmentId), {
         method: 'PATCH',
         headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
         body: JSON.stringify({ confirmation_sent_at: null })
       });
+      if (!rollbackResp.ok) {
+        const rollbackError = await rollbackResp.text().catch(() => 'Unable to read rollback response');
+        console.error('[booking-confirmation] Failed to clear confirmation claim after provider rejection', { appointmentId, status: rollbackResp.status, response: rollbackError });
+      }
       return res.status(502).json({ error: sendData.message || 'The email provider rejected the confirmation.' });
     }
 
+    console.log('[booking-confirmation] Confirmation email accepted by provider', { appointmentId, providerMessageId: sendData.id });
     return res.status(200).json({ success: true, id: sendData.id });
   } catch (err) {
+    console.error('[booking-confirmation] Unexpected error', { appointmentId, message: err && err.message, stack: err && err.stack });
     return res.status(500).json({ error: 'Could not send the booking confirmation.' });
   }
 }
