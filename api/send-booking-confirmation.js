@@ -53,7 +53,8 @@ export default async function handler(req, res) {
     }
 
     const patient = appt.patients;
-    if (!patient || !patient.email) {
+    const recipientEmail = String(patient && patient.email || '').trim().toLowerCase();
+    if (!recipientEmail) {
       console.error('[booking-confirmation] Patient email missing', { appointmentId, patientRecordFound: !!patient });
       return res.status(422).json({ error: 'No email address is saved for this patient.' });
     }
@@ -99,7 +100,7 @@ export default async function handler(req, res) {
       headers: { Authorization: 'Bearer ' + resendKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         from: 'Atlas <onboarding@resend.dev>',
-        to: [patient.email],
+        to: [recipientEmail],
         subject: 'Your appointment is confirmed',
         html
       })
