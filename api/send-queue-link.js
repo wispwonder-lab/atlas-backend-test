@@ -33,12 +33,16 @@ export default async function handler(req, res) {
 
   const { queueEntryId, token } = req.body || {};
   if (!queueEntryId || !UUID_RE.test(queueEntryId) || !token || !TOKEN_RE.test(token)) {
+    console.warn('[queue-link] rejected: bad request body');
     return res.status(400).json({ error: 'A valid queue entry and link token are required.' });
   }
 
   const authHeader = String(req.headers && req.headers.authorization || '');
   const accessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (!accessToken) return res.status(401).json({ error: 'Please sign in again.' });
+  if (!accessToken) {
+    console.warn('[queue-link] rejected: no sign-in token sent');
+    return res.status(401).json({ error: 'Please sign in again.' });
+  }
 
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const resendKey = process.env.RESEND_API_KEY;
@@ -53,14 +57,21 @@ export default async function handler(req, res) {
     const userResp = await fetch(SUPABASE_URL + '/auth/v1/user', {
       headers: { apikey: serviceKey, Authorization: 'Bearer ' + accessToken }
     });
-    if (!userResp.ok) return res.status(401).json({ error: 'Please sign in again.' });
+    if (!userResp.ok) {
+      console.warn('[queue-link] rejected: sign-in not accepted', { status: userResp.status });
+      return res.status(401).json({ error: 'Please sign in again.' });
+    }
     const user = await userResp.json();
-    if (!user || !user.id) return res.status(401).json({ error: 'Please sign in again.' });
+    if (!user || !user.id) {
+      console.warn('[queue-link] rejected: no user in sign-in response');
+      return res.status(401).json({ error: 'Please sign in again.' });
+    }
 
     const roleResp = await fetch(SUPABASE_URL + '/rest/v1/staff_roles?user_id=eq.' + encodeURIComponent(user.id)
       + '&is_active=eq.true&role=in.(receptionist,practice_administrator)&select=practice_id,location_id&limit=1', { headers: svc });
     const roleRows = await roleResp.json();
     if (!roleResp.ok || !Array.isArray(roleRows) || roleRows.length === 0) {
+      console.warn('[queue-link] rejected: no active receptionist or administrator role', { status: roleResp.status, rows: Array.isArray(roleRows) ? roleRows.length : 'n/a' });
       return res.status(403).json({ error: 'You do not have access to do this.' });
     }
     const staff = roleRows[0];
@@ -70,26 +81,31 @@ export default async function handler(req, res) {
       + '&select=id,practice_id,location_id,status,token_hash,expires_at,patients(first_name,email),practices(name)&limit=1', { headers: svc });
     const entryRows = await entryResp.json();
     if (!entryResp.ok || !Array.isArray(entryRows) || entryRows.length === 0) {
+      console.warn('[queue-link] rejected: queue entry not found', { queueEntryId, status: entryResp.status, rows: Array.isArray(entryRows) ? entryRows.length : 'n/a' });
       return res.status(404).json({ error: 'Queue entry not found.' });
     }
     const entry = entryRows[0];
     if (entry.practice_id !== staff.practice_id || (staff.location_id && entry.location_id !== staff.location_id)) {
+      console.warn('[queue-link] rejected: entry is outside this staff member\'s practice or location', { queueEntryId, samePractice: entry.practice_id === staff.practice_id });
       return res.status(403).json({ error: 'You do not have access to do this.' });
     }
     if (!['waiting', 'called', 'with_practitioner', 'stepped_away'].includes(entry.status)
         || (entry.expires_at && new Date(entry.expires_at) <= new Date())) {
+      console.warn('[queue-link] rejected: entry not active or expired', { queueEntryId, status: entry.status, expired: !!(entry.expires_at && new Date(entry.expires_at) <= new Date()) });
       return res.status(409).json({ error: 'This patient is no longer in the queue.' });
     }
 
     // 3. The token sent must be the one this entry currently holds.
     const tokenHash = createHash('sha256').update(token).digest('hex');
     if (!sameHash(tokenHash, entry.token_hash)) {
+      console.warn('[queue-link] rejected: link token does not match the entry', { queueEntryId, hasStoredHash: !!entry.token_hash });
       return res.status(403).json({ error: 'This link is no longer current.' });
     }
 
     // 4. Recipient.
     const patient = entry.patients;
     const recipient = String(patient && patient.email || '').trim().toLowerCase();
+    if (!recipient) console.warn('[queue-link] rejected: no email on patient', { queueEntryId });
     if (!recipient) return res.status(422).json({ sent: false, reason: 'no_email', error: 'No email address is saved for this patient.' });
 
     // 5. Sender. Until a domain is verified in Resend, only the test recipient can receive mail.
@@ -98,7 +114,10 @@ export default async function handler(req, res) {
     let from = '';
     if (verifiedFrom) from = verifiedFrom;
     else if (testRecipient && recipient === testRecipient) from = 'Atlas <onboarding@resend.dev>';
-    else return res.status(200).json({ sent: false, reason: 'not_configured' });
+    else {
+      console.warn('[queue-link] not sent: no verified sender and recipient is not the test recipient', { queueEntryId });
+      return res.status(200).json({ sent: false, reason: 'not_configured' });
+    }
 
     const base = String(process.env.QUEUE_STATUS_BASE_URL || DEFAULT_STATUS_BASE_URL).replace(/\/+$/, '');
     const link = base + '/?token=' + token;
