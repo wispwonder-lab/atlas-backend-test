@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 
 const SUPABASE_URL = 'https://ppffrufhxitjpebkexjz.supabase.co';
+// Public (publishable) key, the same one the receptionist page uses. It is not a secret.
+const SUPABASE_PUBLIC_KEY = 'sb_publishable_yQwm3d09oQ53pMPH9kPefA_XxGqt3rg';
 const DEFAULT_STATUS_BASE_URL = 'https://atlas-app-iota-weld.vercel.app/queue-status';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN_RE = /^[0-9a-f]{64}$/;
@@ -77,8 +79,10 @@ export default async function handler(req, res) {
     const staff = roleRows[0];
 
     // 2. The queue entry must belong to that practice (and location, if the role has one).
+    // It is read as the signed-in receptionist, so the database's own access rules apply.
+    const asUser = { apikey: process.env.SUPABASE_PUBLIC_KEY || SUPABASE_PUBLIC_KEY, Authorization: 'Bearer ' + accessToken };
     const entryResp = await fetch(SUPABASE_URL + '/rest/v1/queue_entries?id=eq.' + encodeURIComponent(queueEntryId)
-      + '&select=id,practice_id,location_id,status,token_hash,expires_at,patients(first_name,email),practices(name)&limit=1', { headers: svc });
+      + '&select=id,practice_id,location_id,status,token_hash,expires_at,patients(first_name,email),practices(name)&limit=1', { headers: asUser });
     const entryRows = await entryResp.json();
     if (!entryResp.ok || !Array.isArray(entryRows) || entryRows.length === 0) {
       console.warn('[queue-link] rejected: queue entry not found', { queueEntryId, status: entryResp.status, rows: Array.isArray(entryRows) ? entryRows.length : 'n/a' });
